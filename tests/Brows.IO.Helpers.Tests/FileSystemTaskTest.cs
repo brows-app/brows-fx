@@ -1,6 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -216,6 +220,129 @@ internal sealed class FileSystemTaskTest {
     }
 
     [Test]
+    public async Task Delete_ManyLockedFiles_ThrowsAndDeletesOtherFiles() {
+        if (OperatingSystem.IsWindows() == false) {
+            Assert.Ignore("Open files only block deletion on Windows.");
+        }
+        var root = Path.Combine(_directory, "root");
+        Directory.CreateDirectory(root);
+        var locked = new List<string>();
+        for (var f = 0; f < 1100; f++) {
+            var path = Path.Combine(root, $"locked{f:D4}.txt");
+            File.WriteAllText(path, "item");
+            locked.Add(path);
+        }
+        for (var f = 0; f < 200; f++) {
+            File.WriteAllText(Path.Combine(root, $"file{f:D3}.txt"), "item");
+        }
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var streams = new List<FileStream>();
+        var error = default(Exception);
+        try {
+            foreach (var path in locked) {
+                streams.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None));
+            }
+            try {
+                await FileSystemTask.Delete(new DirectoryInfo(root), null, cancellation.Token);
+            }
+            catch (Exception exception) {
+                error = exception;
+            }
+        }
+        finally {
+            foreach (var stream in streams) {
+                stream.Dispose();
+            }
+        }
+
+        using (Assert.EnterMultipleScope()) {
+            Assert.That(error, Is.InstanceOf<IOException>());
+            Assert.That(Directory.GetFiles(root).Order(), Is.EqualTo(locked.Order()));
+        }
+    }
+
+    [Test]
+    public async Task Delete_CancelledDuringDirectoryPhase_ThrowsAndKeepsRemainingDirectories() {
+        var root = Path.Combine(_directory, "root");
+        for (var d = 0; d < 100; d++) {
+            Directory.CreateDirectory(Path.Combine(root, $"folder{d:D3}"));
+        }
+        using var cancellation = new CancellationTokenSource();
+        var progress = new CancelingProgress(cancellation);
+        var error = default(Exception);
+
+        try {
+            await FileSystemTask.Delete(new DirectoryInfo(root), progress, cancellation.Token);
+        }
+        catch (Exception exception) {
+            error = exception;
+        }
+
+        using (Assert.EnterMultipleScope()) {
+            Assert.That(error, Is.InstanceOf<OperationCanceledException>());
+            Assert.That(Directory.Exists(root), Is.True);
+            Assert.That(Directory.GetDirectories(root), Has.Length.EqualTo(99));
+        }
+    }
+
+    [Test]
+    public async Task Delete_FileWithUnreadableAttributes_DoesNotReportSuccessWhileFileRemains() {
+        if (!OperatingSystem.IsWindows()) {
+            Assert.Ignore("Access control lists are only applied on Windows.");
+            return;
+        }
+        var parent = Path.Combine(_directory, "parent");
+        Directory.CreateDirectory(parent);
+        var path = Path.Combine(parent, "file.txt");
+        File.WriteAllText(path, "item");
+        var error = default(Exception);
+
+        using (DeniedAccess.Apply(new FileInfo(path), FileSystemRights.ReadAttributes))
+        using (DeniedAccess.Apply(new DirectoryInfo(parent), FileSystemRights.ListDirectory)) {
+            if (new FileInfo(path).Exists) {
+                Assert.Ignore("The file's attributes are still readable.");
+            }
+            try {
+                await FileSystemTask.Delete(new FileInfo(path), null, CancellationToken.None);
+            }
+            catch (Exception exception) {
+                error = exception;
+            }
+        }
+
+        var reportedSuccessButFileRemains = error is null && File.Exists(path);
+        Assert.That(reportedSuccessButFileRemains, Is.False);
+    }
+
+    [Test]
+    public async Task Delete_DirectoryWithUnreadableAttributes_DoesNotReportSuccessWhileDirectoryRemains() {
+        if (!OperatingSystem.IsWindows()) {
+            Assert.Ignore("Access control lists are only applied on Windows.");
+            return;
+        }
+        var parent = Path.Combine(_directory, "parent");
+        var root = Path.Combine(parent, "root");
+        Directory.CreateDirectory(root);
+        var error = default(Exception);
+
+        using (DeniedAccess.Apply(new DirectoryInfo(root), FileSystemRights.ReadAttributes))
+        using (DeniedAccess.Apply(new DirectoryInfo(parent), FileSystemRights.ListDirectory)) {
+            if (new DirectoryInfo(root).Exists) {
+                Assert.Ignore("The directory's attributes are still readable.");
+            }
+            try {
+                await FileSystemTask.Delete(new DirectoryInfo(root), null, CancellationToken.None);
+            }
+            catch (Exception exception) {
+                error = exception;
+            }
+        }
+
+        var reportedSuccessButDirectoryRemains = error is null && Directory.Exists(root);
+        Assert.That(reportedSuccessButDirectoryRemains, Is.False);
+    }
+
+    [Test]
     public void Nonexistent_CollisionThatDoesNotChangePath_Throws() {
         string path = Path.Combine(_directory, "existing.txt");
         File.WriteAllText(path, "item");
@@ -300,6 +427,72 @@ internal sealed class FileSystemTaskTest {
         public override void AddToProgress(long value) => Interlocked.Add(ref _progress, value);
 
         public override void SetCurrentInfo(FileSystemInfo value) {
+        }
+    }
+
+    private sealed class CancelingProgress : FileSystemProgress {
+        private readonly CancellationTokenSource Cancellation;
+
+        public CancelingProgress(CancellationTokenSource cancellation) {
+            Cancellation = cancellation;
+        }
+
+        public override void AddToTarget(long value) {
+        }
+
+        public override void AddToProgress(long value) {
+            if (value > 0) {
+                Cancellation.Cancel();
+            }
+        }
+
+        public override void SetCurrentInfo(FileSystemInfo value) {
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private sealed class DeniedAccess : IDisposable {
+        private readonly FileSystemInfo Info;
+        private readonly FileSystemAccessRule Rule;
+
+        private DeniedAccess(FileSystemInfo info, FileSystemAccessRule rule) {
+            Info = info;
+            Rule = rule;
+        }
+
+        private static FileSystemSecurity GetSecurity(FileSystemInfo info) {
+            if (info is DirectoryInfo directory) {
+                return directory.GetAccessControl();
+            }
+            return ((FileInfo)info).GetAccessControl();
+        }
+
+        private static void SetSecurity(FileSystemInfo info, FileSystemSecurity security) {
+            if (info is DirectoryInfo directory) {
+                directory.SetAccessControl((DirectorySecurity)security);
+                return;
+            }
+            ((FileInfo)info).SetAccessControl((FileSecurity)security);
+        }
+
+        public static DeniedAccess Apply(FileSystemInfo info, FileSystemRights rights) {
+            var rule = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User, rights, AccessControlType.Deny);
+            var security = GetSecurity(info);
+            security.AddAccessRule(rule);
+            SetSecurity(info, security);
+            return new DeniedAccess(info, rule);
+        }
+
+        public void Dispose() {
+            var exists = Info is DirectoryInfo
+                ? Directory.Exists(Info.FullName)
+                : File.Exists(Info.FullName);
+            if (exists == false) {
+                return;
+            }
+            var security = GetSecurity(Info);
+            security.RemoveAccessRuleSpecific(Rule);
+            SetSecurity(Info, security);
         }
     }
 }

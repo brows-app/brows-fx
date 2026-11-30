@@ -16,23 +16,21 @@ internal sealed class FileDeleter {
             Log.Debug(nameof(Delete) + " > " + file.FullName);
         }
         return Task.Run(cancellationToken: cancellationToken, action: () => {
-            file.Refresh();
-            if (file.Exists == false) {
-                return;
-            }
+            /*
+             * Attempt the delete without checking existence first. Exists is also false when the attributes
+             * can't be read, which would count an unreadable file as deleted. A missing file is not an error:
+             * Delete ignores it, and a missing directory is caught below.
+             */
             try {
                 file.Delete();
             }
-            catch (UnauthorizedAccessException exception) {
+            catch (UnauthorizedAccessException exception) when (!Directory.Exists(file.FullName)) {
                 if (Log.Info()) {
                     Log.Info(nameof(UnauthorizedAccessException) + " > " + file.FullName, exception);
                 }
                 try {
                     file.Attributes = FileAttributes.Normal;
-                    file.Refresh();
-                    if (file.Exists) {
-                        file.Delete();
-                    }
+                    file.Delete();
                 }
                 catch (FileNotFoundException) {
                 }

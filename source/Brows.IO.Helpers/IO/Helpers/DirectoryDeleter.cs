@@ -6,11 +6,12 @@ using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
-using DIRECTORY = System.IO.Directory;
 
 namespace Brows.IO.Helpers;
 
 internal sealed class DirectoryDeleter {
+    private const int MinimumPruneThreshold = 1024;
+
     private static readonly ILog Log = Logging.For(typeof(DirectoryDeleter));
 
     private static Task Delete(DirectoryInfo directory, CancellationToken cancellationToken) {
@@ -21,22 +22,24 @@ internal sealed class DirectoryDeleter {
             Log.Debug(nameof(Delete) + " > " + directory.FullName);
         }
         return Task.Run(cancellationToken: cancellationToken, action: () => {
+            /*
+             * Attempt the delete without checking existence first, because Exists is also false when the
+             * attributes can't be read. A missing directory throws DirectoryNotFoundException, caught below.
+             * The attribute reset is skipped when the path is a file.
+             */
             try {
-                if (DIRECTORY.Exists(directory.FullName) == false) {
-                    return;
-                }
                 try {
                     directory.Delete(recursive: true);
                 }
                 catch (DirectoryNotFoundException) {
                 }
-                catch (UnauthorizedAccessException exception) {
+                catch (UnauthorizedAccessException exception) when (!File.Exists(directory.FullName)) {
                     if (Log.Info()) {
                         Log.Info(nameof(UnauthorizedAccessException) + " > " + directory.FullName, exception);
                     }
                     deleteAfterReset(directory);
                 }
-                catch (IOException exception) {
+                catch (IOException exception) when (!File.Exists(directory.FullName)) {
                     if (Log.Info()) {
                         Log.Info(exception);
                     }
@@ -65,6 +68,7 @@ internal sealed class DirectoryDeleter {
         var progressLock = new object();
         var targetReady = false;
         var pendingProgress = 0L;
+        var pruneThreshold = MinimumPruneThreshold;
         using var deleteLimit = new SemaphoreSlim(Math.Max(1, Math.Min(8, Environment.ProcessorCount)));
         void setCurrentInfo(FileSystemInfo value) {
             lock (progressLock) {
@@ -116,8 +120,13 @@ internal sealed class DirectoryDeleter {
                 if (item is FileInfo file) {
                     await deleteLimit.WaitAsync(cancellationToken).ConfigureAwait(false);
                     fileTasks.Add(deleteFile(file));
-                    if (fileTasks.Count >= 1024) {
+                    if (fileTasks.Count >= pruneThreshold) {
+                        /*
+                         * Failed and cancelled tasks are kept for the final WhenAll. Doubling the
+                         * threshold keeps the pruning linear when many of them accumulate.
+                         */
                         fileTasks.RemoveAll(task => task.IsCompletedSuccessfully);
+                        pruneThreshold = Math.Max(MinimumPruneThreshold, fileTasks.Count * 2);
                     }
                 }
                 else if (item is DirectoryInfo directory) {
@@ -147,21 +156,11 @@ internal sealed class DirectoryDeleter {
         if (deleteError != null) {
             ExceptionDispatchInfo.Capture(deleteError).Throw();
         }
-        setCurrentInfo(Directory);
-        try {
-            await Delete(Directory, cancellationToken).ConfigureAwait(false);
-            addToProgress(directories.Count + 1);
-            return;
-        }
-        catch (OperationCanceledException) {
-            throw;
-        }
-        catch (Exception exception) {
-            if (Log.Info()) {
-                Log.Info(exception);
-            }
-        }
-        var fallbackErrors = new List<Exception>();
+        /*
+         * Delete the directories deepest first, so the token is checked between directories. Each delete is
+         * recursive, so it also removes entries the scan did not find, and removes a link without following it.
+         */
+        var directoryErrors = new List<Exception>();
         foreach (var directory in directories.OrderByDescending(item => item.FullName.Length)) {
             cancellationToken.ThrowIfCancellationRequested();
             setCurrentInfo(directory);
@@ -172,9 +171,12 @@ internal sealed class DirectoryDeleter {
                 throw;
             }
             catch (Exception exception) {
-                fallbackErrors.Add(exception);
+                directoryErrors.Add(exception);
             }
             addToProgress(1);
+        }
+        if (cancellationToken.IsCancellationRequested) {
+            cancellationToken.ThrowIfCancellationRequested();
         }
         setCurrentInfo(Directory);
         try {
@@ -184,8 +186,8 @@ internal sealed class DirectoryDeleter {
             throw;
         }
         catch (Exception exception) {
-            fallbackErrors.Add(exception);
-            throw new AggregateException(fallbackErrors);
+            directoryErrors.Add(exception);
+            throw new AggregateException(directoryErrors);
         }
         addToProgress(1);
     }
